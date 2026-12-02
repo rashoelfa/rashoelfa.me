@@ -18,6 +18,24 @@
     --line: 44 44 44;
   }
 
+  /* Dark forest green palette and monospace typography for the ASCII scenery theme. */
+  .ascii {
+    --paper: 9 22 15;
+    --ink: 190 242 205;
+    --muted: 112 168 130;
+    --line: 34 64 46;
+    color-scheme: dark;
+  }
+
+  .ascii body,
+  .ascii .font-sans {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  .ascii #fluid {
+    display: none;
+  }
+
   html {
     background: rgb(var(--paper));
     color: rgb(var(--ink));

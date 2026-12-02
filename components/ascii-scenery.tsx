@@ -3,8 +3,6 @@ import { useTheme } from "next-themes";
 import gsap from "gsap";
 
 const CHARSET = " .:-=+*#%@";
-// ponytail: color mode rebuilds ~15k inline-styled spans/frame on the main thread; drop resolution or fps if low-end devices jank.
-const FRAME_INTERVAL = 1 / 15;
 const BASE_CAM_Y = 9.5;
 const BASE_CAM_Z = 34;
 const CLOUD_WRAP_X = 95;
@@ -56,6 +54,78 @@ function nearHillHeight(localX: number, localZ: number, depth: number): number {
   return -3.5 + envelope * (1.2 + h * 9.5 * valley);
 }
 
+function getGridSize(width: number, height: number): { cols: number; rows: number } {
+  const narrow = width < 768;
+  const cellW = narrow ? 7 : 8;
+  const cellH = narrow ? 12 : 14;
+  return {
+    cols: Math.max(1, Math.ceil(width / cellW)),
+    rows: Math.max(1, Math.ceil(height / cellH)),
+  };
+}
+
+function createGlyphAtlasCanvas(): HTMLCanvasElement {
+  const slotW = 40;
+  const slotH = 70;
+  const canvas = document.createElement("canvas");
+  canvas.width = slotW * CHARSET.length;
+  canvas.height = slotH;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 56px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (let i = 0; i < CHARSET.length; i++) {
+      ctx.fillText(CHARSET[i], (i + 0.5) * slotW, slotH * 0.52);
+    }
+  }
+  return canvas;
+}
+
+const ASCII_VERT = /* glsl */ `
+  void main() {
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+  }
+`;
+
+const ASCII_FRAG = /* glsl */ `
+  uniform sampler2D tScene;
+  uniform sampler2D tGlyphs;
+  uniform vec2 uGrid;
+  uniform float uCount;
+  uniform vec2 uResolution;
+  uniform float uOpacity;
+
+  void main() {
+    vec2 uv = gl_FragCoord.xy / uResolution;
+    vec2 g = uv * uGrid;
+    vec2 cell = floor(g);
+    vec2 cuv = fract(g);
+
+    vec3 c = texture(tScene, (cell + 0.5) / uGrid).rgb;
+    float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float l = pow(max(lum, 0.0), 1.0 / 2.2);
+
+    // Slight gain so lit slopes reach dense glyphs while black sky stays blank space (idx 0).
+    float idx = floor(clamp(l * 1.15, 0.0, 0.9999) * uCount);
+    if (l < 0.02) idx = 0.0;
+
+    // Inset horizontal cell UV slightly so linear filtering never bleeds into neighboring slots.
+    // CanvasTexture uses default flipY = true, matching gl_FragCoord's bottom-up cuv.y.
+    float gx = (idx + mix(0.02, 0.98, cuv.x)) / uCount;
+    float mask = texture(tGlyphs, vec2(gx, cuv.y)).a;
+
+    vec3 hue = c / max(max(c.r, c.g), max(c.b, 1e-4));
+    vec3 col = hue * mix(0.45, 1.0, clamp(l, 0.0, 1.0));
+    vec3 srgb = sRGBTransferOETF(vec4(col, 1.0)).rgb;
+
+    float alpha = mask * uOpacity;
+    gl_FragColor = vec4(srgb * alpha, alpha);
+  }
+`;
+
 function AsciiSceneryStage() {
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -67,39 +137,47 @@ function AsciiSceneryStage() {
     let teardown: (() => void) | undefined;
 
     (async () => {
-      const [THREE, { AsciiEffect }] = await Promise.all([
-        import("three"),
-        import("three/addons/effects/AsciiEffect.js"),
-      ]);
+      const THREE = await import("three");
       if (cancelled) return;
 
       let renderer: InstanceType<typeof THREE.WebGLRenderer>;
       try {
-        renderer = new THREE.WebGLRenderer();
+        renderer = new THREE.WebGLRenderer({ alpha: true, antialias: false, powerPreference: "low-power" });
       } catch {
         return;
       }
 
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setClearColor(0x000000, 0);
+      renderer.domElement.style.display = "block";
+      renderer.domElement.style.width = "100%";
+      renderer.domElement.style.height = "100%";
+      container.appendChild(renderer.domElement);
+
       const scene = new THREE.Scene();
-      // Keep background black so sky maps to spaces with invert:true; haze teal fog
+      // Keep background black so sky maps to blank cells; haze teal fog
       // shifts distant ridges toward cool atmospheric blue-teal while keeping them readable.
       scene.background = new THREE.Color(0x000000);
       scene.fog = new THREE.Fog(0x3d7f86, 48, 155);
 
-      const camera = new THREE.PerspectiveCamera(
-        48,
-        Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight),
-        0.5,
-        220
-      );
+      const initW = Math.max(1, window.innerWidth);
+      const initH = Math.max(1, window.innerHeight);
+      const initGrid = getGridSize(initW, initH);
+
+      const camera = new THREE.PerspectiveCamera(48, initW / initH, 0.5, 220);
       const lookTarget = new THREE.Vector3(0, 5.5, -25);
 
-      const resolution = window.innerWidth < 768 ? 0.13 : 0.17;
-      const effect = new AsciiEffect(renderer, CHARSET, { color: true, invert: true, resolution });
-      effect.domElement.style.backgroundColor = "transparent";
-      effect.domElement.style.userSelect = "none";
-      effect.domElement.style.pointerEvents = "none";
-      container.appendChild(effect.domElement);
+      const rt = new THREE.WebGLRenderTarget(initGrid.cols, initGrid.rows, {
+        minFilter: THREE.NearestFilter,
+        magFilter: THREE.NearestFilter,
+        depthBuffer: true,
+      });
+
+      const atlasTex = new THREE.CanvasTexture(createGlyphAtlasCanvas());
+      atlasTex.minFilter = THREE.LinearFilter;
+      atlasTex.magFilter = THREE.LinearFilter;
+      atlasTex.generateMipmaps = false;
+      atlasTex.colorSpace = THREE.NoColorSpace;
 
       const geometries = new Set<InstanceType<typeof THREE.BufferGeometry>>();
       const materials = new Set<InstanceType<typeof THREE.Material>>();
@@ -111,6 +189,28 @@ function AsciiSceneryStage() {
         materials.add(m);
         return m;
       };
+
+      const asciiScene = new THREE.Scene();
+      const asciiCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      const asciiMat = trackMat(
+        new THREE.ShaderMaterial({
+          vertexShader: ASCII_VERT,
+          fragmentShader: ASCII_FRAG,
+          depthTest: false,
+          depthWrite: false,
+          uniforms: {
+            tScene: { value: rt.texture },
+            tGlyphs: { value: atlasTex },
+            uGrid: { value: new THREE.Vector2(initGrid.cols, initGrid.rows) },
+            uCount: { value: CHARSET.length },
+            uResolution: { value: new THREE.Vector2(initW, initH) },
+            uOpacity: { value: 0.85 },
+          },
+        })
+      );
+      const asciiQuad = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(2, 2)), asciiMat);
+      asciiQuad.frustumCulled = false;
+      asciiScene.add(asciiQuad);
 
       // Warm sun-side key light angled slightly forward for clear slope relief + cool ambient fill.
       const sunLight = new THREE.DirectionalLight(0xfff2d6, 3.2);
@@ -236,17 +336,30 @@ function AsciiSceneryStage() {
       sun.position.set(15, 22, -90);
       scene.add(sun);
 
-      // Soft white drifting clouds built from a single shared low-poly sphere geometry.
+      // Soft white drifting clouds with gentle vertical bob and subtle scale breathing.
       const cloudGeo = trackGeo(new THREE.SphereGeometry(1, 7, 5));
       const cloudMat = trackMat(new THREE.MeshLambertMaterial({ color: 0xf4f7ff, flatShading: true, fog: false }));
       const cloudSpecs = [
-        { x: -62, y: 24, z: -64, scale: 3.4, speed: 0.75 },
-        { x: -18, y: 27, z: -52, scale: 2.8, speed: 0.95 },
-        { x: 26, y: 20, z: -40, scale: 2.4, speed: 1.15 },
-        { x: 64, y: 26, z: -70, scale: 3.8, speed: 0.65 },
-        { x: -38, y: 18, z: -34, scale: 2.1, speed: 1.25 },
+        { x: -78, y: 26, z: -72, scale: 3.7, speed: 0.75 },
+        { x: -46, y: 21, z: -50, scale: 2.6, speed: 1.35 },
+        { x: -20, y: 28, z: -60, scale: 3.2, speed: 0.95 },
+        { x: 4, y: 18, z: -32, scale: 2.0, speed: 1.75 },
+        { x: 28, y: 22, z: -42, scale: 2.5, speed: 1.25 },
+        { x: 54, y: 29, z: -68, scale: 3.6, speed: 0.85 },
+        { x: 80, y: 24, z: -54, scale: 2.9, speed: 1.15 },
+        { x: -64, y: 17, z: -30, scale: 1.9, speed: 1.65 },
+        { x: -2, y: 31, z: -76, scale: 3.9, speed: 0.65 },
       ];
-      const clouds: { group: InstanceType<typeof THREE.Group>; speed: number }[] = [];
+      const clouds: {
+        group: InstanceType<typeof THREE.Group>;
+        baseY: number;
+        speed: number;
+        bobAmp: number;
+        bobSpeed: number;
+        breatheAmp: number;
+        breatheSpeed: number;
+        phase: number;
+      }[] = [];
       for (let i = 0; i < cloudSpecs.length; i++) {
         const spec = cloudSpecs[i];
         const group = new THREE.Group();
@@ -264,7 +377,114 @@ function AsciiSceneryStage() {
         }
         group.position.set(spec.x, spec.y, spec.z);
         scene.add(group);
-        clouds.push({ group, speed: spec.speed });
+        clouds.push({
+          group,
+          baseY: spec.y,
+          speed: spec.speed,
+          bobAmp: 0.35 + hash2(i, 1, 83) * 0.4,
+          bobSpeed: 0.35 + hash2(i, 2, 83) * 0.3,
+          breatheAmp: 0.03 + hash2(i, 3, 83) * 0.025,
+          breatheSpeed: 0.25 + hash2(i, 4, 83) * 0.2,
+          phase: hash2(i, 5, 83) * Math.PI * 2,
+        });
+      }
+
+      // Two bright flocks of low-poly flapping birds crossing the sky in loose V formations.
+      const birdMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xf2f7ff, fog: false, side: THREE.DoubleSide }));
+      const birdBodyGeo = trackGeo(new THREE.SphereGeometry(0.24, 6, 4));
+      const makeWingGeo = (sign: number) => {
+        const g = trackGeo(new THREE.BufferGeometry());
+        g.setAttribute(
+          "position",
+          new THREE.BufferAttribute(
+            new Float32Array([
+              0, 0.24, 0.35,
+              0, -0.2, -0.45,
+              sign * 1.6, 0.06, -0.1,
+            ]),
+            3
+          )
+        );
+        g.computeBoundingSphere();
+        return g;
+      };
+      const leftWingGeo = makeWingGeo(-1);
+      const rightWingGeo = makeWingGeo(1);
+
+      const flockSpecs = [
+        { count: 6, x: -24, y: 20.5, z: -19, dir: 1, speed: 5.6, wrapX: 72, scale: 1.9, minY: 18.5, maxY: 23.0 },
+        { count: 5, x: 34, y: 26.5, z: -38, dir: -1, speed: 4.3, wrapX: 92, scale: 2.3, minY: 23.5, maxY: 29.5 },
+      ];
+      const flocks: {
+        group: InstanceType<typeof THREE.Group>;
+        dir: number;
+        speed: number;
+        wrapX: number;
+        minY: number;
+        maxY: number;
+        wraps: number;
+        birds: {
+          group: InstanceType<typeof THREE.Group>;
+          leftWing: InstanceType<typeof THREE.Mesh>;
+          rightWing: InstanceType<typeof THREE.Mesh>;
+          baseY: number;
+          phase: number;
+          flapSpeed: number;
+        }[];
+      }[] = [];
+
+      for (let f = 0; f < flockSpecs.length; f++) {
+        const spec = flockSpecs[f];
+        const flockGroup = new THREE.Group();
+        flockGroup.position.set(spec.x, spec.y, spec.z);
+        scene.add(flockGroup);
+
+        const birds: (typeof flocks)[number]["birds"] = [];
+        for (let i = 0; i < spec.count; i++) {
+          const birdGroup = new THREE.Group();
+          const body = new THREE.Mesh(birdBodyGeo, birdMat);
+          body.scale.set(0.8, 0.55, 1.2);
+          const leftWing = new THREE.Mesh(leftWingGeo, birdMat);
+          const rightWing = new THREE.Mesh(rightWingGeo, birdMat);
+          birdGroup.add(body, leftWing, rightWing);
+
+          const rank = Math.ceil(i / 2);
+          const side = i % 2 === 1 ? 1 : -1;
+          const ox = (-spec.dir * rank * 3.1 + (hash2(i, f, 97) - 0.5) * 0.9) * spec.scale;
+          const oy = (side * rank * 0.85 + (hash2(i, f + 10, 97) - 0.5) * 0.7) * spec.scale;
+          const oz = side * rank * 1.4 * spec.scale;
+          const s = spec.scale * (0.9 + hash2(i, f + 20, 97) * 0.22);
+          const phase = hash2(i, f + 30, 97) * Math.PI * 2;
+
+          birdGroup.position.set(ox, oy, oz);
+          birdGroup.scale.setScalar(s);
+          // Slight yaw toward travel direction so wings read clearly as a flapping V silhouette.
+          birdGroup.rotation.y = spec.dir * 0.25;
+          const initialFlap = Math.sin(phase) * 0.6;
+          leftWing.rotation.z = -initialFlap;
+          rightWing.rotation.z = initialFlap;
+
+          flockGroup.add(birdGroup);
+          birds.push({
+            group: birdGroup,
+            leftWing,
+            rightWing,
+            baseY: oy,
+            phase,
+            flapSpeed: 7.4 + hash2(i, f + 40, 97) * 1.8,
+          });
+        }
+
+        flocks.push({
+          group: flockGroup,
+          dir: spec.dir,
+          speed: spec.speed,
+          wrapX: spec.wrapX,
+          minY: spec.minY,
+          maxY: spec.maxY,
+          wraps: 0,
+          birds,
+        });
       }
 
       const timer = new THREE.Timer();
@@ -278,19 +498,31 @@ function AsciiSceneryStage() {
         camera.lookAt(lookTarget);
       };
 
+      const renderFrame = () => {
+        renderer.setRenderTarget(rt);
+        renderer.render(scene, camera);
+        renderer.setRenderTarget(null);
+        renderer.render(asciiScene, asciiCam);
+      };
+
       const sizeToViewport = () => {
         const w = Math.max(1, window.innerWidth);
         const h = Math.max(1, window.innerHeight);
+        const { cols, rows } = getGridSize(w, h);
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
-        effect.setSize(w, h);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.setSize(w, h, false);
+        rt.setSize(cols, rows);
+        asciiMat.uniforms.uGrid.value.set(cols, rows);
+        renderer.getDrawingBufferSize(asciiMat.uniforms.uResolution.value);
       };
       sizeToViewport();
       updateCamera(0, false);
 
       const onResize = () => {
         sizeToViewport();
-        effect.render(scene, camera);
+        renderFrame();
       };
       window.addEventListener("resize", onResize);
 
@@ -305,8 +537,9 @@ function AsciiSceneryStage() {
             intro.z = BASE_CAM_Z;
             parallax.x = 0;
             parallax.y = 0;
+            sun.scale.setScalar(1);
             updateCamera(0, false);
-            effect.render(scene, camera);
+            renderFrame();
             return;
           }
 
@@ -315,6 +548,16 @@ function AsciiSceneryStage() {
           intro.y = 5.2;
           intro.z = 24;
           gsap.to(intro, { y: BASE_CAM_Y, z: BASE_CAM_Z, duration: 2.5, ease: "expo.out" });
+
+          gsap.to(sun.scale, {
+            x: 1.07,
+            y: 1.07,
+            z: 1.07,
+            duration: 3.6,
+            ease: "sine.inOut",
+            repeat: -1,
+            yoyo: true,
+          });
 
           let onPointerMove: ((e: PointerEvent) => void) | undefined;
           if (canHover) {
@@ -331,25 +574,41 @@ function AsciiSceneryStage() {
 
           timer.connect(document);
           timer.reset();
-          let sinceRender = FRAME_INTERVAL;
 
           renderer.setAnimationLoop(() => {
             timer.update();
             const delta = Math.max(0, Math.min(timer.getDelta(), 0.1));
-            sinceRender += delta;
+            const elapsed = timer.getElapsed();
 
             for (const cloud of clouds) {
               cloud.group.position.x += cloud.speed * delta;
               if (cloud.group.position.x > CLOUD_WRAP_X) {
                 cloud.group.position.x = -CLOUD_WRAP_X;
               }
+              cloud.group.position.y = cloud.baseY + Math.sin(elapsed * cloud.bobSpeed + cloud.phase) * cloud.bobAmp;
+              const s = 1 + Math.sin(elapsed * cloud.breatheSpeed + cloud.phase) * cloud.breatheAmp;
+              cloud.group.scale.setScalar(s);
             }
 
-            if (sinceRender < FRAME_INTERVAL) return;
-            sinceRender %= FRAME_INTERVAL;
+            for (let f = 0; f < flocks.length; f++) {
+              const flock = flocks[f];
+              flock.group.position.x += flock.dir * flock.speed * delta;
+              if (flock.dir > 0 ? flock.group.position.x > flock.wrapX : flock.group.position.x < -flock.wrapX) {
+                flock.wraps++;
+                flock.group.position.x = -flock.dir * flock.wrapX;
+                flock.group.position.y =
+                  flock.minY + hash2(f, flock.wraps, 107) * (flock.maxY - flock.minY);
+              }
+              for (const bird of flock.birds) {
+                const flap = Math.sin(elapsed * bird.flapSpeed + bird.phase) * 0.8;
+                bird.leftWing.rotation.z = -flap;
+                bird.rightWing.rotation.z = flap;
+                bird.group.position.y = bird.baseY + Math.sin(elapsed * 1.6 + bird.phase) * 0.55;
+              }
+            }
 
-            updateCamera(timer.getElapsed(), true);
-            effect.render(scene, camera);
+            updateCamera(elapsed, true);
+            renderFrame();
           });
 
           return () => {
@@ -367,10 +626,12 @@ function AsciiSceneryStage() {
         trees.dispose();
         geometries.forEach((g) => g.dispose());
         materials.forEach((m) => m.dispose());
+        rt.dispose();
+        atlasTex.dispose();
         timer.dispose();
         renderer.dispose();
         renderer.forceContextLoss();
-        effect.domElement.remove();
+        renderer.domElement.remove();
       };
     })();
 

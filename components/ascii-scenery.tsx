@@ -3,7 +3,8 @@ import { useTheme } from "next-themes";
 import gsap from "gsap";
 
 const CHARSET = " .:-=+*#%@";
-const FRAME_INTERVAL = 1 / 24;
+// ponytail: color mode rebuilds ~15k inline-styled spans/frame on the main thread; drop resolution or fps if low-end devices jank.
+const FRAME_INTERVAL = 1 / 15;
 const BASE_CAM_Y = 9.5;
 const BASE_CAM_Z = 34;
 const CLOUD_WRAP_X = 95;
@@ -80,10 +81,10 @@ function AsciiSceneryStage() {
       }
 
       const scene = new THREE.Scene();
-      // Black background + fog with AsciiEffect invert:true makes sky blank (" ")
-      // and fades distant ridges into sparser ASCII glyphs.
+      // Keep background black so sky maps to spaces with invert:true; haze teal fog
+      // shifts distant ridges toward cool atmospheric blue-teal while keeping them readable.
       scene.background = new THREE.Color(0x000000);
-      scene.fog = new THREE.Fog(0x000000, 34, 142);
+      scene.fog = new THREE.Fog(0x3d7f86, 48, 155);
 
       const camera = new THREE.PerspectiveCamera(
         48,
@@ -94,9 +95,8 @@ function AsciiSceneryStage() {
       const lookTarget = new THREE.Vector3(0, 5.5, -25);
 
       const resolution = window.innerWidth < 768 ? 0.13 : 0.17;
-      const effect = new AsciiEffect(renderer, CHARSET, { invert: true, resolution });
+      const effect = new AsciiEffect(renderer, CHARSET, { color: true, invert: true, resolution });
       effect.domElement.style.backgroundColor = "transparent";
-      effect.domElement.style.color = "currentColor";
       effect.domElement.style.userSelect = "none";
       effect.domElement.style.pointerEvents = "none";
       container.appendChild(effect.domElement);
@@ -112,35 +112,57 @@ function AsciiSceneryStage() {
         return m;
       };
 
-      // Sun-side key light angled slightly forward so mountain faces show clear slope relief.
-      const sunLight = new THREE.DirectionalLight(0xffffff, 2.8);
+      // Warm sun-side key light angled slightly forward for clear slope relief + cool ambient fill.
+      const sunLight = new THREE.DirectionalLight(0xfff2d6, 3.2);
       sunLight.position.set(42, 28, 16);
       scene.add(sunLight);
-      scene.add(new THREE.AmbientLight(0xffffff, 0.18));
+      scene.add(new THREE.AmbientLight(0xd8ecff, 0.45));
 
-      // Layered mountain ridges: sharp ridged peaks far away, rolling hills near.
+      // Layered mountain ridges: snow-capped blue-teal alpine peaks far away, fresh green hills near.
+      const snowColor = new THREE.Color(0xeef6ff);
+      const vertexColor = new THREE.Color();
       const ridgeSpecs = [
-        { z: -66, w: 260, d: 30, sx: 72, sz: 10, base: -4, amp: 27, freq: 0.028, seed: 11, ridged: true, color: 0xc8dfc8 },
-        { z: -42, w: 210, d: 26, sx: 64, sz: 10, base: -4, amp: 20, freq: 0.036, seed: 23, ridged: true, color: 0xb0ccb0 },
-        { z: -18, w: 160, d: 22, sx: 54, sz: 10, base: -4, amp: 13, freq: 0.044, seed: 31, ridged: false, color: 0x9ec09e },
+        { z: -66, w: 260, d: 30, sx: 72, sz: 10, base: -4, amp: 27, freq: 0.028, seed: 11, ridged: true, color: 0x5f9ea0, snow: [12.0, 17.5, 1.0] as const },
+        { z: -42, w: 210, d: 26, sx: 64, sz: 10, base: -4, amp: 20, freq: 0.036, seed: 23, ridged: true, color: 0x4f9a8e, snow: [12.0, 16.5, 0.7] as const },
+        { z: -18, w: 160, d: 22, sx: 54, sz: 10, base: -4, amp: 13, freq: 0.044, seed: 31, ridged: false, color: 0x5fbf6a, snow: null },
       ];
 
       for (const spec of ridgeSpecs) {
         const geo = trackGeo(new THREE.PlaneGeometry(spec.w, spec.d, spec.sx, spec.sz));
         geo.rotateX(-Math.PI / 2);
         const pos = geo.attributes.position;
+        const colors = spec.snow ? new Float32Array(pos.count * 3) : null;
+        const rockColor = spec.snow ? new THREE.Color(spec.color) : null;
+
         for (let i = 0; i < pos.count; i++) {
           const lx = pos.getX(i);
           const lz = pos.getZ(i);
           const tZ = (lz + spec.d / 2) / spec.d;
           const envelope = Math.sin(tZ * Math.PI);
           const n = fbm(lx * spec.freq, (lz + spec.z) * spec.freq, spec.seed, 4, spec.ridged);
-          pos.setY(i, spec.base + envelope * (2.0 + n * spec.amp));
+          const y = spec.base + envelope * (2.0 + n * spec.amp);
+          pos.setY(i, y);
+
+          if (colors && rockColor && spec.snow) {
+            const [start, end, cap] = spec.snow;
+            const t = THREE.MathUtils.smoothstep(y, start, end) * cap;
+            vertexColor.copy(rockColor).lerp(snowColor, t);
+            colors[i * 3] = vertexColor.r;
+            colors[i * 3 + 1] = vertexColor.g;
+            colors[i * 3 + 2] = vertexColor.b;
+          }
         }
+        if (colors) geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
         geo.computeVertexNormals();
         geo.computeBoundingSphere();
 
-        const mat = trackMat(new THREE.MeshLambertMaterial({ color: spec.color, flatShading: true }));
+        const mat = trackMat(
+          new THREE.MeshLambertMaterial({
+            color: colors ? 0xffffff : spec.color,
+            vertexColors: Boolean(colors),
+            flatShading: true,
+          })
+        );
         const mesh = new THREE.Mesh(geo, mat);
         mesh.position.z = spec.z;
         scene.add(mesh);
@@ -158,7 +180,7 @@ function AsciiSceneryStage() {
       nearGeo.computeBoundingSphere();
       const nearMesh = new THREE.Mesh(
         nearGeo,
-        trackMat(new THREE.MeshLambertMaterial({ color: 0xb4d0b4, flatShading: true }))
+        trackMat(new THREE.MeshLambertMaterial({ color: 0x7ed957, flatShading: true }))
       );
       nearMesh.position.z = 2;
       scene.add(nearMesh);
@@ -177,7 +199,7 @@ function AsciiSceneryStage() {
       meadowGeo.computeBoundingSphere();
       const meadow = new THREE.Mesh(
         meadowGeo,
-        trackMat(new THREE.MeshLambertMaterial({ color: 0x6d8c6d, flatShading: true }))
+        trackMat(new THREE.MeshLambertMaterial({ color: 0x3fa34d, flatShading: true }))
       );
       meadow.position.z = 17;
       scene.add(meadow);
@@ -186,7 +208,7 @@ function AsciiSceneryStage() {
       const treeCount = 22;
       const coneHeight = 3.1;
       const treeGeo = trackGeo(new THREE.ConeGeometry(0.85, coneHeight, 5));
-      const treeMat = trackMat(new THREE.MeshLambertMaterial({ color: 0x7ea47e, flatShading: true }));
+      const treeMat = trackMat(new THREE.MeshLambertMaterial({ color: 0x238752, flatShading: true }));
       const trees = new THREE.InstancedMesh(treeGeo, treeMat, treeCount);
       const dummy = new THREE.Object3D();
       for (let i = 0; i < treeCount; i++) {
@@ -206,17 +228,17 @@ function AsciiSceneryStage() {
       trees.computeBoundingSphere();
       scene.add(trees);
 
-      // Sun disc low behind the far peaks (fog:false keeps it bright and crisp).
+      // Warm golden sun disc low behind the far peaks (fog:false keeps it bright and crisp).
       const sun = new THREE.Mesh(
         trackGeo(new THREE.SphereGeometry(5.2, 18, 14)),
-        trackMat(new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false }))
+        trackMat(new THREE.MeshBasicMaterial({ color: 0xffd166, fog: false }))
       );
       sun.position.set(15, 22, -90);
       scene.add(sun);
 
-      // Soft drifting clouds built from a single shared low-poly sphere geometry.
+      // Soft white drifting clouds built from a single shared low-poly sphere geometry.
       const cloudGeo = trackGeo(new THREE.SphereGeometry(1, 7, 5));
-      const cloudMat = trackMat(new THREE.MeshLambertMaterial({ color: 0x9ab29a, flatShading: true }));
+      const cloudMat = trackMat(new THREE.MeshLambertMaterial({ color: 0xf4f7ff, flatShading: true, fog: false }));
       const cloudSpecs = [
         { x: -62, y: 24, z: -64, scale: 3.4, speed: 0.75 },
         { x: -18, y: 27, z: -52, scale: 2.8, speed: 0.95 },
@@ -358,7 +380,7 @@ function AsciiSceneryStage() {
     };
   }, []);
 
-  return <div ref={containerRef} aria-hidden className="pointer-events-none fixed inset-0 -z-10 overflow-hidden text-ink/70" />;
+  return <div ref={containerRef} aria-hidden className="pointer-events-none fixed inset-0 -z-10 overflow-hidden" />;
 }
 
 export default function AsciiScenery() {
